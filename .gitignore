@@ -1,3 +1,4 @@
 .env
-__pycache__/
-*.pyc
+
+# ビルド成果物
+/discord-converter

@@ -1,39 +1,53 @@
-FROM python:3.9.13-bullseye
+# syntax=docker/dockerfile:1
 
-# タイムゾーン
-RUN apt update; apt -y install tzdata && \
-cp /usr/share/zoneinfo/Asia/Tokyo /etc/localtime
+# ---- ビルドステージ ----
+FROM golang:1.27-bookworm AS builder
 
-RUN apt update
-RUN apt -yV upgrade
+WORKDIR /src
 
-# poppler (PDF処理用)
-RUN apt install -y poppler-utils poppler-data
+# 依存関係を先に取得してレイヤーキャッシュを効かせる
+COPY go.mod go.sum ./
+RUN go mod download
 
-# libreoffice (オフィスファイル変換用)
-RUN apt install -y libgl1-mesa-dev
-RUN apt install -y libreoffice libreoffice-l10n-ja libreoffice-dmaths libreoffice-ogltrans libreoffice-writer2xhtml libreoffice-help-ja
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/discord-converter .
 
-# 日本語用のフォント (文字化け対策)
-RUN wget https://moji.or.jp/wp-content/ipafont/IPAexfont/IPAexfont00301.zip
-RUN unzip IPAexfont00301.zip
-RUN mkdir -p /usr/share/fonts/ipa
-RUN cp IPAexfont00301/*.ttf /usr/share/fonts/ipa
+# Playwright CLI を実行イメージにコピーして Chromium を導入する
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
+    -o /out/playwright github.com/mxschmitt/playwright-go/cmd/playwright
 
-# フォントを更新
-RUN fc-cache -fv
+# ---- 実行ステージ ----
+FROM debian:bookworm-slim
 
-RUN pip install -U pip==23.0.1
+ENV DEBIAN_FRONTEND=noninteractive \
+    TZ=Asia/Tokyo \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    PLAYWRIGHT_DRIVER_PATH=/ms-playwright-go
+
+# タイムゾーン / PDF処理 (poppler) / Office変換 (LibreOffice) / 日本語フォント (IPA)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        tzdata \
+        ca-certificates \
+        poppler-utils \
+        poppler-data \
+        libreoffice \
+        libreoffice-l10n-ja \
+        libreoffice-help-ja \
+        fontconfig \
+        fonts-ipaexfont-gothic \
+        fonts-ipaexfont-mincho \
+    && ln -snf /usr/share/zoneinfo/Asia/Tokyo /etc/localtime \
+    && fc-cache -fv \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /out/playwright /usr/local/bin/playwright
+
+# Chromium 本体と実行に必要な依存ライブラリを導入
+RUN playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /out/discord-converter /usr/local/bin/discord-converter
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install -r requirements.txt
-
-# PlaywrightのChromiumをインストール（依存ライブラリ含む）
-RUN playwright install --with-deps chromium
-
-# ソースコードをコンテナ内にコピー
-COPY . .
-
-CMD ["python", "main.py"]
+CMD ["/usr/local/bin/discord-converter"]
